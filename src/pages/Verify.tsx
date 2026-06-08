@@ -5,12 +5,23 @@ import Card from "../components/ui/Card";
 import { Button } from "../components/ui/Button";
 import EmptyState from "../components/ui/EmptyState";
 import SectionHeader from "../components/ui/SectionHeader";
-import { CertificateWithDetails, formatDate, isSupabaseConfigured, requireSupabase } from "../lib/workflow";
+import { formatDate, isSupabaseConfigured, logSupabaseError, requireSupabase } from "../lib/workflow";
+
+type VerificationResult = {
+  certificate_id: string;
+  status: string;
+  generated_at: string;
+  participant_name: string | null;
+  participant_email: string | null;
+  participant_student_id: string | null;
+  event_name: string | null;
+  event_date: string | null;
+};
 
 export default function Verify() {
   const { certificateId: certificateIdParam } = useParams();
   const [certificateId, setCertificateId] = useState(certificateIdParam ?? "");
-  const [result, setResult] = useState<CertificateWithDetails | null>(null);
+  const [result, setResult] = useState<VerificationResult | null>(null);
   const [searched, setSearched] = useState(false);
   const [message, setMessage] = useState("");
 
@@ -21,17 +32,18 @@ export default function Verify() {
 
     const client = requireSupabase();
     const { data, error } = await client
-      .from("certificates")
-      .select("*, events(name,event_date), participants(name,email,student_id)")
-      .eq("certificate_id", nextCertificateId.trim().toUpperCase())
+      .rpc("verify_certificate", {
+        p_certificate_id: nextCertificateId.trim().toUpperCase(),
+      })
       .maybeSingle();
 
     if (error) {
+      logSupabaseError("Verify certificate failed", error);
       setMessage(error.message);
       return;
     }
 
-    setResult((data as CertificateWithDetails | null) ?? null);
+    setResult((data as VerificationResult | null) ?? null);
   }
 
   async function handleSearch(event: FormEvent<HTMLFormElement>) {
@@ -105,16 +117,16 @@ export default function Verify() {
               </div>
               <div>
                 <dt className="text-sm font-semibold text-muted">Participant</dt>
-                <dd className="mt-1 text-lg font-semibold text-ink">{result.participants?.name ?? "Unknown"}</dd>
+                <dd className="mt-1 text-lg font-semibold text-ink">{result.participant_name ?? "Unknown"}</dd>
               </div>
               <div>
                 <dt className="text-sm font-semibold text-muted">Event</dt>
-                <dd className="mt-1 text-lg font-semibold text-ink">{result.events?.name ?? "Unknown"}</dd>
+                <dd className="mt-1 text-lg font-semibold text-ink">{result.event_name ?? "Unknown"}</dd>
               </div>
-              {result.events?.event_date ? (
+              {result.event_date ? (
                 <div>
                   <dt className="text-sm font-semibold text-muted">Event date</dt>
-                  <dd className="mt-1 text-lg font-semibold text-ink">{formatDate(result.events.event_date)}</dd>
+                  <dd className="mt-1 text-lg font-semibold text-ink">{formatDate(result.event_date)}</dd>
                 </div>
               ) : null}
             </dl>

@@ -32,6 +32,7 @@ export type AttendanceRecord = {
 
 export type CertificateRecord = {
   id: string;
+  user_id: string;
   event_id: string;
   participant_id: string;
   attendance_id: string | null;
@@ -61,6 +62,29 @@ export function isDuplicateCertificateError(error: unknown) {
   );
 }
 
+export function logSupabaseError(context: string, error: unknown) {
+  if (!error || typeof error !== "object") {
+    console.error(`[Supabase] ${context}`, error);
+    return;
+  }
+
+  const candidate = error as {
+    code?: string;
+    message?: string;
+    details?: string;
+    hint?: string;
+    status?: number;
+  };
+
+  console.error(`[Supabase] ${context}`, {
+    code: candidate.code,
+    message: candidate.message,
+    details: candidate.details,
+    hint: candidate.hint,
+    status: candidate.status,
+  });
+}
+
 export async function getCertificateRecord(eventId: string, participantId: string) {
   const client = requireSupabase();
   const { data, error } = await client
@@ -71,10 +95,47 @@ export async function getCertificateRecord(eventId: string, participantId: strin
     .maybeSingle();
 
   if (error) {
+    logSupabaseError("Fetch existing certificate failed", error);
     throw error;
   }
 
   return (data ?? null) as CertificateRecord | null;
+}
+
+export async function getOrCreateCertificate(input: {
+  eventId: string;
+  participantId: string;
+  attendanceId: string | null;
+}) {
+  const client = requireSupabase();
+
+  const existing = await getCertificateRecord(input.eventId, input.participantId);
+  if (existing) {
+    return existing;
+  }
+
+  const { data, error } = await client
+    .rpc("get_or_create_certificate", {
+      p_event_id: input.eventId,
+      p_participant_id: input.participantId,
+      p_attendance_id: input.attendanceId,
+    })
+    .single();
+
+  if (!error && data) {
+    return data as CertificateRecord;
+  }
+
+  logSupabaseError("Create certificate failed", error);
+
+  if (isDuplicateCertificateError(error)) {
+    const duplicateFallback = await getCertificateRecord(input.eventId, input.participantId);
+    if (duplicateFallback) {
+      return duplicateFallback;
+    }
+  }
+
+  throw new Error("Unable to create a certificate record.");
 }
 
 export function requireSupabase() {

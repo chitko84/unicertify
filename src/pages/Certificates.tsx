@@ -9,10 +9,9 @@ import {
   CertificateRecord,
   EventRecord,
   ParticipantRecord,
-  generateCertificateId,
-  getCertificateRecord,
+  getOrCreateCertificate,
   isSupabaseConfigured,
-  isDuplicateCertificateError,
+  logSupabaseError,
   requireSupabase,
 } from "../lib/workflow";
 
@@ -86,17 +85,22 @@ async function loadLogoBytes() {
   }
 }
 
-async function buildCertificatePdf(data: {
+async function generateCertificatePdf(data: {
   certificateId: string;
-  participantName: string;
-  eventName: string;
-  eventDate: string;
-  issueDate: string;
+  participantName?: string | null;
+  eventName?: string | null;
+  eventDate?: string | null;
+  issueDate?: string | null;
 }) {
   const { PDFDocument, StandardFonts, rgb } = await import("pdf-lib");
   const pdf = await PDFDocument.create();
   const page = pdf.addPage([842, 595]);
   const { width, height } = page.getSize();
+  const certificateId = data.certificateId.trim() || "UC-UNKNOWN";
+  const participantName = data.participantName?.trim() || "Participant";
+  const eventName = data.eventName?.trim() || "Event";
+  const eventDate = data.eventDate?.trim() || formatEventDate(null);
+  const issueDate = data.issueDate?.trim() || formatSafeDate(null);
 
   const fontRegular = await pdf.embedFont(StandardFonts.Helvetica);
   const fontBold = await pdf.embedFont(StandardFonts.HelveticaBold);
@@ -162,19 +166,19 @@ async function buildCertificatePdf(data: {
 
   centerText("This is proudly presented to", 14, fontRegular, 374, rgb(0.39, 0.46, 0.54));
 
-  centerText(data.participantName, 24, fontBold, 322);
+  centerText(participantName, 24, fontBold, 322);
 
   centerText("for successfully participating in", 14, fontRegular, 278, rgb(0.39, 0.46, 0.54));
 
-  centerText(data.eventName, 22, fontBold, 242, rgb(0.15, 0.39, 0.92));
+  centerText(eventName, 22, fontBold, 242, rgb(0.15, 0.39, 0.92));
 
-  centerText(`Event date: ${data.eventDate}`, 12, fontRegular, 214, rgb(0.39, 0.46, 0.54));
+  centerText(`Event date: ${eventDate}`, 12, fontRegular, 214, rgb(0.39, 0.46, 0.54));
 
-  centerText(`Issued on ${data.issueDate}`, 14, fontRegular, 182);
+  centerText(`Issued on ${issueDate}`, 14, fontRegular, 182);
 
-  centerText(`Certificate ID: ${data.certificateId}`, 14, fontBold, 150);
+  centerText(`Certificate ID: ${certificateId}`, 14, fontBold, 150);
 
-  centerText(`Verification URL: /verify/${data.certificateId}`, 12, fontRegular, 122, rgb(0.39, 0.46, 0.54));
+  centerText(`Verification URL: /verify/${certificateId}`, 12, fontRegular, 122, rgb(0.39, 0.46, 0.54));
 
   centerText("Verified by UniCertify", 14, fontBold, 82, rgb(0.15, 0.39, 0.92));
 
@@ -284,55 +288,6 @@ export default function Certificates() {
     }
   }, [eventId]);
 
-  async function ensureCertificateRecord(participant: PresentParticipant) {
-    const client = requireSupabase();
-
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      const existing = await getCertificateRecord(eventId, participant.id);
-      if (existing) {
-        debugLog("Reusing existing certificate", existing.certificate_id, participant.id);
-        return existing;
-      }
-
-      const certificateId = await generateCertificateId();
-      debugLog("Creating certificate", {
-        attempt: attempt + 1,
-        eventId,
-        participantId: participant.id,
-        certificateId,
-      });
-
-      const { data, error } = await client
-        .from("certificates")
-        .insert({
-          event_id: eventId,
-          participant_id: participant.id,
-          attendance_id: participant.attendance_id,
-          certificate_id: certificateId,
-          status: "generated",
-        })
-        .select("*")
-        .single();
-
-      if (!error && data) {
-        return data as CertificateRecord;
-      }
-
-      if (!isDuplicateCertificateError(error)) {
-        throw error;
-      }
-
-      debugLog("Duplicate certificate conflict detected, retrying", error);
-    }
-
-    const fallback = await getCertificateRecord(eventId, participant.id);
-    if (fallback) {
-      return fallback;
-    }
-
-    throw new Error("Unable to create a certificate record.");
-  }
-
   async function generatePdf(participant: PresentParticipant) {
     setFeedback(null);
     setBusyParticipantId(participant.id);
@@ -343,13 +298,18 @@ export default function Certificates() {
         return;
       }
 
-      const certificate = await ensureCertificateRecord(participant);
+      const certificate = await getOrCreateCertificate({
+        eventId,
+        participantId: participant.id,
+        attendanceId: participant.attendance_id,
+      });
+      debugLog("Using certificate", certificate.certificate_id, participant.id);
       const selectedEvent = events.find((event) => event.id === eventId);
-      const certificateId = certificate.certificate_id?.trim() || (await generateCertificateId());
-      const participantName = participant.name.trim() || "Unnamed participant";
-      const eventName = selectedEvent?.name?.trim() || "UniCertify Event";
+      const certificateId = certificate.certificate_id?.trim() || "UC-UNKNOWN";
+      const participantName = participant.name.trim() || "Participant";
+      const eventName = selectedEvent?.name?.trim() || "Event";
       const issueDate = formatSafeDate(certificate.generated_at);
-      const bytes = await buildCertificatePdf({
+      const bytes = await generateCertificatePdf({
         certificateId,
         participantName,
         eventName,
@@ -361,6 +321,7 @@ export default function Certificates() {
       setFeedback({ kind: "success", text: `PDF generated for ${participantName}.` });
     } catch (error) {
       debugLog("PDF generation failed", error);
+      logSupabaseError("Generate PDF failed", error);
       setFeedback({
         kind: "error",
         text: error instanceof Error ? error.message : "Unable to generate the PDF.",
