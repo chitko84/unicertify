@@ -10,7 +10,9 @@ import {
   EventRecord,
   ParticipantRecord,
   generateCertificateId,
+  getCertificateRecord,
   isSupabaseConfigured,
+  isDuplicateCertificateError,
   requireSupabase,
 } from "../lib/workflow";
 
@@ -20,6 +22,7 @@ type PresentParticipant = ParticipantRecord & {
 };
 
 const logoUrl = new URL("../assets/branding/uni_cerify_logo.png", import.meta.url).href;
+const isDevelopment = import.meta.env.DEV;
 
 function formatSafeDate(value?: string | null) {
   if (!value) return new Date().toLocaleDateString();
@@ -47,6 +50,12 @@ function fileNameFor(certificateId: string) {
   return `${certificateId}.pdf`;
 }
 
+function debugLog(...args: unknown[]) {
+  if (isDevelopment) {
+    console.debug("[Certificates]", ...args);
+  }
+}
+
 async function downloadPdf(bytes: Uint8Array, certificateId: string) {
   const safeBytes = new Uint8Array(bytes);
   const blob = new Blob([safeBytes.buffer as ArrayBuffer], {
@@ -59,7 +68,22 @@ async function downloadPdf(bytes: Uint8Array, certificateId: string) {
   document.body.appendChild(link);
   link.click();
   link.remove();
-  URL.revokeObjectURL(url);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function loadLogoBytes() {
+  try {
+    const response = await fetch(logoUrl);
+    if (!response.ok) {
+      debugLog("Logo fetch skipped", response.status, response.statusText);
+      return null;
+    }
+
+    return new Uint8Array(await response.arrayBuffer());
+  } catch (error) {
+    debugLog("Logo load failed", error);
+    return null;
+  }
 }
 
 async function buildCertificatePdf(data: {
@@ -76,10 +100,11 @@ async function buildCertificatePdf(data: {
 
   const fontRegular = await pdf.embedFont(StandardFonts.Helvetica);
   const fontBold = await pdf.embedFont(StandardFonts.HelveticaBold);
-  const logoResponse = await fetch(logoUrl);
-  const logoBuffer = await logoResponse.arrayBuffer();
-  const logoBytes = new Uint8Array(logoBuffer);
-  const logo = await pdf.embedPng(logoBytes);
+  const logoBytes = await loadLogoBytes();
+  const logo = logoBytes ? await pdf.embedPng(logoBytes).catch((error) => {
+    debugLog("Logo embed failed", error);
+    return null;
+  }) : null;
 
   const centerText = (
     text: string,
@@ -115,13 +140,15 @@ async function buildCertificatePdf(data: {
     color: rgb(0.15, 0.39, 0.92),
   });
 
-  const logoDims = logo.scaleToFit(64, 64);
-  page.drawImage(logo, {
-    x: 48,
-    y: height - 96,
-    width: logoDims.width,
-    height: logoDims.height,
-  });
+  if (logo) {
+    const logoDims = logo.scaleToFit(64, 64);
+    page.drawImage(logo, {
+      x: 48,
+      y: height - 96,
+      width: logoDims.width,
+      height: logoDims.height,
+    });
+  }
 
   page.drawText("UniCertify", {
     x: 124,
@@ -161,7 +188,7 @@ export default function Certificates() {
   const [attendance, setAttendance] = useState<AttendanceRecord[]>([]);
   const [certificates, setCertificates] = useState<CertificateRecord[]>([]);
   const [loading, setLoading] = useState(true);
-  const [message, setMessage] = useState("");
+  const [feedback, setFeedback] = useState<{ kind: "success" | "error"; text: string } | null>(null);
   const [busyParticipantId, setBusyParticipantId] = useState<string | null>(null);
 
   const presentParticipants = useMemo<PresentParticipant[]>(() => {
@@ -193,7 +220,7 @@ export default function Certificates() {
     const { data, error } = await client.from("events").select("*").order("event_date", { ascending: true });
 
     if (error) {
-      setMessage(error.message);
+      setFeedback({ kind: "error", text: error.message });
       setLoading(false);
       return;
     }
@@ -204,7 +231,7 @@ export default function Certificates() {
     setLoading(false);
   }
 
-  async function loadWorkflowData(currentEventId: string) {
+  async function loadWorkflowData(currentEventId: string, reportErrors = true) {
     if (!currentEventId) {
       setParticipants([]);
       setAttendance([]);
@@ -220,19 +247,28 @@ export default function Certificates() {
     ]);
 
     if (participantsResult.error) {
-      setMessage(participantsResult.error.message);
+      debugLog("Failed to load participants", participantsResult.error);
+      if (reportErrors) {
+        setFeedback({ kind: "error", text: participantsResult.error.message });
+      }
     } else {
       setParticipants((participantsResult.data ?? []) as ParticipantRecord[]);
     }
 
     if (attendanceResult.error) {
-      setMessage(attendanceResult.error.message);
+      debugLog("Failed to load attendance", attendanceResult.error);
+      if (reportErrors) {
+        setFeedback({ kind: "error", text: attendanceResult.error.message });
+      }
     } else {
       setAttendance((attendanceResult.data ?? []) as AttendanceRecord[]);
     }
 
     if (certificatesResult.error) {
-      setMessage(certificatesResult.error.message);
+      debugLog("Failed to load certificates", certificatesResult.error);
+      if (reportErrors) {
+        setFeedback({ kind: "error", text: certificatesResult.error.message });
+      }
     } else {
       setCertificates((certificatesResult.data ?? []) as CertificateRecord[]);
     }
@@ -249,60 +285,86 @@ export default function Certificates() {
   }, [eventId]);
 
   async function ensureCertificateRecord(participant: PresentParticipant) {
-    if (participant.certificate) {
-      return participant.certificate;
-    }
-
     const client = requireSupabase();
-    const certificateId = await generateCertificateId();
-    const { data, error } = await client
-      .from("certificates")
-      .insert({
-        event_id: eventId,
-        participant_id: participant.id,
-        attendance_id: participant.attendance_id,
-        certificate_id: certificateId,
-        status: "generated",
-      })
-      .select("*")
-      .single();
 
-    if (error) {
-      throw error;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const existing = await getCertificateRecord(eventId, participant.id);
+      if (existing) {
+        debugLog("Reusing existing certificate", existing.certificate_id, participant.id);
+        return existing;
+      }
+
+      const certificateId = await generateCertificateId();
+      debugLog("Creating certificate", {
+        attempt: attempt + 1,
+        eventId,
+        participantId: participant.id,
+        certificateId,
+      });
+
+      const { data, error } = await client
+        .from("certificates")
+        .insert({
+          event_id: eventId,
+          participant_id: participant.id,
+          attendance_id: participant.attendance_id,
+          certificate_id: certificateId,
+          status: "generated",
+        })
+        .select("*")
+        .single();
+
+      if (!error && data) {
+        return data as CertificateRecord;
+      }
+
+      if (!isDuplicateCertificateError(error)) {
+        throw error;
+      }
+
+      debugLog("Duplicate certificate conflict detected, retrying", error);
     }
 
-    await loadWorkflowData(eventId);
-    return data as CertificateRecord;
+    const fallback = await getCertificateRecord(eventId, participant.id);
+    if (fallback) {
+      return fallback;
+    }
+
+    throw new Error("Unable to create a certificate record.");
   }
 
   async function generatePdf(participant: PresentParticipant) {
-    setMessage("");
+    setFeedback(null);
     setBusyParticipantId(participant.id);
 
     try {
-      if (!participant.id || !participant.name) {
-        setMessage("Participant details are missing. Please check this participant record.");
+      if (!participant.id) {
+        setFeedback({ kind: "error", text: "Participant details are missing. Please check this participant record." });
         return;
       }
 
       const certificate = await ensureCertificateRecord(participant);
-      if (!certificate.certificate_id) {
-        setMessage("Certificate details are missing. Please try generating the certificate again.");
-        return;
-      }
-
       const selectedEvent = events.find((event) => event.id === eventId);
+      const certificateId = certificate.certificate_id?.trim() || (await generateCertificateId());
+      const participantName = participant.name.trim() || "Unnamed participant";
+      const eventName = selectedEvent?.name?.trim() || "UniCertify Event";
       const issueDate = formatSafeDate(certificate.generated_at);
       const bytes = await buildCertificatePdf({
-        certificateId: certificate.certificate_id,
-        participantName: participant.name,
-        eventName: selectedEvent?.name ?? "UniCertify Event",
+        certificateId,
+        participantName,
+        eventName,
         eventDate: formatEventDate(selectedEvent?.event_date),
         issueDate,
       });
-      await downloadPdf(bytes, certificate.certificate_id);
+      await downloadPdf(bytes, certificateId);
+      void loadWorkflowData(eventId, false);
+      setFeedback({ kind: "success", text: `PDF generated for ${participantName}.` });
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "Unable to generate the PDF.");
+      debugLog("PDF generation failed", error);
+      setFeedback({
+        kind: "error",
+        text: error instanceof Error ? error.message : "Unable to generate the PDF.",
+      });
     } finally {
       setBusyParticipantId(null);
     }
@@ -377,7 +439,15 @@ export default function Certificates() {
               </div>
             ))}
           </div>
-          {message ? <p className="mt-4 rounded-lg bg-red-50 p-4 text-sm text-red-700">{message}</p> : null}
+          {feedback ? (
+            <p
+              className={`mt-4 rounded-lg p-4 text-sm ${
+                feedback.kind === "success" ? "bg-emerald-50 text-emerald-700" : "bg-red-50 text-red-700"
+              }`}
+            >
+              {feedback.text}
+            </p>
+          ) : null}
         </Card>
       )}
     </>
